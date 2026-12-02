@@ -1,0 +1,34 @@
+diff --git a/src/NitroRendererHostConfig.ts b/src/NitroRendererHostConfig.ts
+index 19159ac..2db22b6 100644
+--- a/src/NitroRendererHostConfig.ts
++++ b/src/NitroRendererHostConfig.ts
+@@ -9,7 +9,7 @@ import type {
+   ReconcilerHostContext,
+   ReconcilerProps,
+ } from "./types/NitroUIReconcilerHostConfig";
+-import { DefaultEventPriority } from "react-reconciler/constants";
++import { DiscreteEventPriority, NoEventPriority } from "react-reconciler/constants";
+ import type { View } from "./specs/View.nitro";
+ import { viewRegistry } from "./ViewRegistry";
+ import { getViewLayoutNode } from "./getViewLayoutNode";
+@@ -34,7 +34,10 @@ const reconcilerViewRegistry = viewRegistry as {
+ };
+ 
+ export function createNitroRenderer(rootView: View) {
+-  let currentUpdatePriority = DefaultEventPriority;
++  // REFERENCE ONLY, not recommended: every update with no explicit priority
++  // is Discrete (SyncLane). Loses batching across ticks and time slicing for
++  // non-transition updates; passive effects flush synchronously.
++  let currentUpdatePriority: number = NoEventPriority;
+ 
+   const mountedViews = new Map<NLNodeRef, View>();
+   const layoutRootNode = getViewLayoutNode(rootView);
+@@ -213,7 +216,7 @@ export function createNitroRenderer(rootView: View) {
+       return currentUpdatePriority;
+     },
+     resolveUpdatePriority() {
+-      return currentUpdatePriority;
++      return currentUpdatePriority !== NoEventPriority ? currentUpdatePriority : DiscreteEventPriority;
+     },
+     scheduleMicrotask(fn) {
+       return globalThis.queueMicrotask(fn);

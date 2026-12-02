@@ -1,0 +1,26 @@
+diff --git a/src/installGlobals.ts b/src/installGlobals.ts
+index 99b0209..efd1f9c 100644
+--- a/src/installGlobals.ts
++++ b/src/installGlobals.ts
+@@ -41,6 +41,21 @@ globalThis.clearInterval = (timeoutId) => {
+   return timers.clearInterval(timeoutId)
+ }
+ 
++// setImmediate: the `scheduler` package prefers it over MessageChannel and
++// setTimeout(0) and reads it once at module init. NaN is a sentinel the
++// patched HybridTimers.kt turns into an asynchronous looper message, which a
++// pending traversal's sync barrier does not hold (a plain 0 ms timeout waits
++// for the next frame). Requires the nitro-ui-core HybridTimers patch;
++// iOS keeps a normal 0 ms timer for NaN.
++{
++  const g = globalThis as { setImmediate?: unknown; clearImmediate?: unknown }
++  if (typeof g.setImmediate !== 'function') {
++    g.setImmediate = (callback: (...args: unknown[]) => void, ...args: unknown[]) =>
++      timers.setTimeout(args.length === 0 ? callback : () => callback(...args), NaN)
++    g.clearImmediate = (id: number) => timers.clearTimeout(id)
++  }
++}
++
+ globalThis.URL = URL
+ globalThis.URLSearchParams = URLSearchParams
+ 

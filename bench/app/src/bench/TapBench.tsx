@@ -19,7 +19,7 @@
 // frames is animation frames that ran during the render and slices is
 // setImmediate calls, so a render that yields shows both well above 1.
 import { memo, startTransition, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { TapGestureRecognizer, Text, TextInput, View, useSafeAreaInsets } from 'react-nitro-renderer'
+import { TapGestureRecognizer, Text, TextInput, View, useSafeAreaInsets } from 'nitro-ui-renderer'
 import mono from '../assets/fonts/DroidSansMono.ttf'
 import { COLUMN_COUNT } from './grid'
 
@@ -151,7 +151,7 @@ const RowView = memo(function RowView({ row, hidden }: { row: Row; hidden: numbe
 function Band({ label, color, onTap }: { label: string; color: string; onTap: () => void }) {
   const latest = useRef(onTap)
   latest.current = onTap
-  const [gestures] = useState(() => () => {
+  const [gestures] = useState(() => {
     const tap = new TapGestureRecognizer()
     tap.onTap = () => latest.current()
     return [tap]

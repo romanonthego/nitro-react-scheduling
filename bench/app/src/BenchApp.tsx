@@ -1,6 +1,6 @@
 // Mount one scene as the app root: LiveSheetBench for run_matrix.py,
 // TapBench for run_taps.py.
-import { View, useSafeAreaInsets } from 'react-nitro-renderer'
+import { View, useSafeAreaInsets } from 'nitro-ui-renderer'
 import { LiveSheetBench } from './bench/LiveSheetBench'
 import { TapBench } from './bench/TapBench'
 

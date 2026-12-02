@@ -57,11 +57,21 @@ def run_once(package, repeat, out, events, gap, heavy):
         tag, ready = lines.get(timeout=60)
         while not (tag == 'tap' and ready.startswith('ready')):
             tag, ready = lines.get(timeout=60)
+        # The scene logs `ready` again when the safe-area inset changes; with
+        # sync updates the first line can come before the inset is known, so
+        # let it settle and use the last one.
+        settle = time.time() + 2
+        while time.time() < settle:
+            try:
+                tag, text = lines.get(timeout=max(0.01, settle - time.time()))
+            except queue.Empty:
+                break
+            if tag == 'tap' and text.startswith('ready'):
+                ready = text
         info = fields(ready)
         print(f'  {package}: {ready}', flush=True)
         band_y = round(float(info['bandY']) * density)
         input_y = round(float(info['inputY']) * density)
-        time.sleep(2)
 
         def wait(tag, prefix, timeout):
             # Only lines with the expected tag and prefix count (an IME can log a stray `ready`).

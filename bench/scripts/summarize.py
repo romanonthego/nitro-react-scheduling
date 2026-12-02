@@ -13,6 +13,8 @@ from collections import defaultdict
 METRICS = ['commitMedian', 'commitP95', 'schedMedian', 'workMedian', 'workP95', 'jsFps', 'gfxFps', 'skipped']
 SPLIT = ['workMedian', 'workP95', 'coreP50', 'coreP95', 'hostP50', 'hostP95', 'queryP50', 'queryP95',
          'layoutP50', 'layoutP95', 'hostCallsP50', 'queryCallsP50', 'noLayoutCommits']
+# Dispatch -> presenting vsync (estimate; see frameClock in driver.ts).
+DISPLAY = ['displayMedian', 'displayP95', 'displayFramesMedian', 'inFrameShare', 'commitP95', 'jsFps', 'gfxFps']
 TAIL = ['tailWork', 'tailCore', 'tailHost', 'tailQuery', 'tailLayout']
 SCENARIOS = ['sparse', 'dense', 'churn']
 
@@ -47,11 +49,16 @@ def main(paths):
             if record['scenario'] == 'probe':
                 probes[record.get('arm', record['impl'])].append(record)
                 continue
+            if 'inFrame' in record and record.get('frames'):
+                record['inFrameShare'] = record['inFrame'] / record['frames']
             prof = int(record.get('prof', 0))
             groups[(record['scenario'], record.get('arm', record['impl']), prof)].append(record)
             if prof:
                 cal[record.get('arm', record['impl'])].append(record.get('calNs'))
     table(groups, METRICS)
+    if any('displayMedian' in r for rows in groups.values() for r in rows):
+        print()
+        table(groups, DISPLAY)
     for arm, records in sorted(probes.items()):
         keys = sorted(k for k in records[0] if '.' in k)
         print(f"macrotask {arm}: setImmediate={records[0].get('setImmediate')} immediateCallsBefore=" +

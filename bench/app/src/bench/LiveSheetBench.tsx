@@ -1,7 +1,7 @@
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useReducer, useState } from 'react'
-import { Text, View } from 'react-nitro-renderer'
+import { Text, View } from 'nitro-ui-renderer'
 import mono from '../assets/fonts/DroidSansMono.ttf'
-import { laneProbe, probeView, recordProf, resetProf, startBench, type Flight, type SheetAction } from './driver'
+import { laneProbe, probeView, recordPresent, recordProf, resetProf, startBench, type Flight, type SheetAction } from './driver'
 import { COLUMN_COUNT, initialRows, updateRows, type Row } from './grid'
 import { BENCH_MODE_DEFINE } from './impl'
 
@@ -130,6 +130,7 @@ function Sheet() {
       action.samples.scheduling.push(action.tr - action.t0)
       action.samples.work.push(t1 - action.tr)
       recordProf(action.samples, t1 - action.tr)
+      recordPresent(action)
     }
     flight.pending = null
   }, [action, flight])

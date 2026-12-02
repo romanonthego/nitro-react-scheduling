@@ -1,4 +1,1 @@
-node_modules/
-*.apk
-bench-apks/
-.DS_Store
+__pycache__/

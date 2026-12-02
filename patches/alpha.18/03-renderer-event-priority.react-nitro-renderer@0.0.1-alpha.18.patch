@@ -87,7 +87,7 @@ index 104291a..7c49820 100644
      return subscription.remove
    }, [observesSelection])
  
-diff --git b/src/eventPriority.ts b/src/eventPriority.ts
+diff --git a/src/eventPriority.ts b/src/eventPriority.ts
 new file mode 100644
 index 0000000..817646a
 --- /dev/null

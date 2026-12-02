@@ -1,0 +1,13 @@
+diff --git a/src/NitroRendererHostConfig.ts b/src/NitroRendererHostConfig.ts
+index 19159ac..cb12a23 100644
+--- a/src/NitroRendererHostConfig.ts
++++ b/src/NitroRendererHostConfig.ts
+@@ -334,6 +334,8 @@ export function createNitroRenderer(rootView: View) {
+     }
+     reconciler.flushSyncFromReconciler(update);
+   }
++  // BENCH ONLY: lets the bench driver flush its rAF dispatch synchronously.
++  (globalThis as { __benchFlushSync?: (update: () => void) => void }).__benchFlushSync = flushSync;
+ 
+   function requestPortalLayout(container: ReactRoot) {
+     queueMicrotask(() => {

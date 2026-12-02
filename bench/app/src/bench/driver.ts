@@ -9,6 +9,12 @@ const WINDOWS = 3
 type WindowSamples = {
   commits: number[]
   scheduling: number[]
+  // Dispatch -> the vsync that presents the commit (estimate, see displayFrame).
+  display: number[]
+  // Vsyncs from the dispatching frame to the presenting one.
+  displayFrames: number[]
+  // Commits that landed inside the dispatching frame callback (before its traversal).
+  inFrame: number
   // First render start to layout effect: render, mutations and layout solve.
   work: number[]
   skipped: number
@@ -49,7 +55,7 @@ export function recordProf(samples: WindowSamples, work: number) {
 
 function newSamples(): WindowSamples {
   return {
-    commits: [], scheduling: [], work: [], skipped: 0, intervals: 0, intervalMs: 0,
+    commits: [], scheduling: [], display: [], displayFrames: [], inFrame: 0, work: [], skipped: 0, intervals: 0, intervalMs: 0,
     prof: prof === null ? null : { host: [], query: [], layout: [], core: [], hostCalls: [], queryCalls: [], layoutCalls: [], rows: [] },
   }
 }
@@ -97,9 +103,36 @@ function profFields(out: ProfSamples): string {
 
 export type SheetAction =
   | { type: 'reset' }
-  | { type: 'frame'; update: GridUpdate; samples: WindowSamples | null; t0: number; tr: number | null }
+  | {
+      type: 'frame'; update: GridUpdate; samples: WindowSamples | null; t0: number; tr: number | null
+      // Frame index of the dispatching rAF tick.
+      frame: number
+    }
 
 export type Flight = { pending: SheetAction | null }
+
+/**
+ * Frame bookkeeping for dispatch -> displayed frame. Choreographer runs the
+ * rAF callbacks (CALLBACK_ANIMATION) before the traversal of the same frame,
+ * so a commit made inside the dispatching tick (sync lane or flushSync) is
+ * drawn by that frame's traversal and presented at the next vsync. A commit
+ * made later, from a scheduler task, is drawn by the first traversal after
+ * it and presented one vsync after that. `index` counts rAF ticks; `inTick`
+ * is true from the start of a tick through its microtask checkpoint (React
+ * queues its sync-lane microtask during dispatch, before the one that clears
+ * it). The presenting vsync is taken as the start of the rAF tick returned
+ * by recordPresent. This assumes the render thread finishes each frame
+ * within one vsync; frames it drops are not seen here (gfxinfo covers them).
+ */
+export const frameClock = { index: 0, inTick: false }
+
+/** Called from the layout effect that commits a frame action. */
+export function recordPresent(action: { frame: number; t0: number; samples: WindowSamples | null }) {
+  if (action.samples === null) return
+  const inFrame = frameClock.inTick && frameClock.index === action.frame
+  if (inFrame) action.samples.inFrame++
+  presenting.push({ at: inFrame ? action.frame + 1 : frameClock.index + 2, frame: action.frame, t0: action.t0, samples: action.samples })
+}
 
 export const laneProbe: { set: ((value: number) => void) | null; committed: number } = { set: null, committed: 0 }
 
@@ -194,6 +227,9 @@ function probeMacrotasks(done: () => void) {
   run(0)
 }
 
+/** Committed frame actions waiting for the rAF tick that marks their presenting vsync. */
+export const presenting: { at: number; frame: number; t0: number; samples: WindowSamples }[] = []
+
 function median(sorted: number[]) {
   const middle = Math.floor(sorted.length / 2)
   if (sorted.length % 2) return sorted[middle]!
@@ -202,6 +238,8 @@ function median(sorted: number[]) {
 
 function logWindow(scenario: string, window: number, samples: WindowSamples) {
   const { commits, scheduling, work, skipped, intervals, intervalMs, prof: profSamples } = samples
+  const display = sortNum(samples.display)
+  const displayFrames = sortNum(samples.displayFrames)
   commits.sort((a, b) => a - b)
   scheduling.sort((a, b) => a - b)
   work.sort((a, b) => a - b)
@@ -214,6 +252,8 @@ function logWindow(scenario: string, window: number, samples: WindowSamples) {
     ` commitMedian=${median(commits).toFixed(3)} commitP95=${p95.toFixed(3)} commitMean=${mean.toFixed(3)}` +
     ` schedMedian=${median(scheduling).toFixed(3)} workMedian=${median(work).toFixed(3)}` +
     ` workP95=${(work[Math.ceil(frames * 0.95) - 1] ?? 0).toFixed(3)} jsFps=${jsFps}` +
+    ` displayMedian=${median(display).toFixed(3)} displayP95=${pct(display, 0.95).toFixed(3)}` +
+    ` displayFramesMedian=${median(displayFrames)} inFrame=${samples.inFrame}` +
     (profSamples === null ? '' : profFields(profSamples)),
   )
 }
@@ -226,12 +266,15 @@ export function startBench(mode: 'run' | 'smoke', flight: Flight, dispatch: (act
   let phaseStart: number | null = null
   let previousRaf: number | null = null
   let smokeFrames = 0
+  presenting.length = 0
 
+  const flushSync = (globalThis as { __benchFlushSync?: (update: () => void) => void }).__benchFlushSync
   function dispatchFrame() {
-    const action: SheetAction = { type: 'frame', update: feed(), samples, t0: 0, tr: null }
+    const action: SheetAction = { type: 'frame', update: feed(), samples, t0: 0, tr: null, frame: frameClock.index }
     flight.pending = action
     action.t0 = performance.now()
-    dispatch(action)
+    if (flushSync !== undefined) flushSync(() => dispatch(action))
+    else dispatch(action)
   }
 
   function smokeStep() {
@@ -290,7 +333,21 @@ export function startBench(mode: 'run' | 'smoke', flight: Flight, dispatch: (act
   }
 
   function tick(now: number) {
+    frameClock.index++
+    frameClock.inTick = true
+    const tickStart = performance.now()
+    for (let i = presenting.length - 1; i >= 0; i--) {
+      const entry = presenting[i]!
+      if (entry.at > frameClock.index) continue
+      entry.samples.display.push(tickStart - entry.t0)
+      entry.samples.displayFrames.push(entry.at - entry.frame)
+      presenting.splice(i, 1)
+    }
     const running = mode === 'smoke' ? smokeStep() : runStep(now)
+    // Queued after the dispatch, so after React's sync-lane microtask.
+    queueMicrotask(() => {
+      frameClock.inTick = false
+    })
     if (running) raf = requestAnimationFrame(tick)
   }
 
@@ -298,7 +355,7 @@ export function startBench(mode: 'run' | 'smoke', flight: Flight, dispatch: (act
   prof = (globalThis as { __benchProf?: BenchProf }).__benchProf ?? null
   const label = REACT_IMPL + (flags.sync === true ? '-sync' : '')
   const profOn = prof !== null && flags.prof === true
-  console.log(`[bench] start impl=${label} prof=${profOn ? 1 : 0} calNs=${calibrate().toFixed(1)} flags=${JSON.stringify(flags).replace(/ /g, '')}`)
+  console.log(`[bench] start impl=${label} flushSyncDispatch=${(globalThis as { __benchFlushSync?: unknown }).__benchFlushSync !== undefined} prof=${profOn ? 1 : 0} calNs=${calibrate().toFixed(1)} flags=${JSON.stringify(flags).replace(/ /g, '')}`)
   let raf = requestAnimationFrame(() => probeLanes(() => probeMacrotasks(() => {
     raf = requestAnimationFrame(tick)
   })))
