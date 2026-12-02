@@ -1,0 +1,8 @@
+bench/app/src/assets/fonts/DroidSansMono.ttf
+  Droid Sans Mono, Copyright (C) 2008 The Android Open Source Project.
+  Licensed under the Apache License, Version 2.0:
+  https://www.apache.org/licenses/LICENSE-2.0
+
+The patches in patches/ and bench/patches/ modify files of the
+react-nitro-runtime, react-nitro-core and react-nitro-renderer npm packages;
+those files remain under their packages' MIT license and copyright.

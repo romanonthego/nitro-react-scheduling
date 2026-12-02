@@ -1,0 +1,364 @@
+diff --git a/Sources/ReactNitroRuntimeCxx/JSRuntime.cpp b/Sources/ReactNitroRuntimeCxx/JSRuntime.cpp
+index 7d104c2..e856cab 100644
+--- a/Sources/ReactNitroRuntimeCxx/JSRuntime.cpp
++++ b/Sources/ReactNitroRuntimeCxx/JSRuntime.cpp
+@@ -52,6 +52,7 @@ JSRuntime::JSRuntime()
+     _dispatcher->withJSEntry(*_runtime, [&] {
+       nitro::layout::installHermesBindings(*_runtime);
+       nitro::install(*_runtime, _dispatcher);
++      _dispatcher->installPostTask(*_runtime);
+     });
+ 
+     // Register the shared HybridClass descriptors once for all runtimes.
+diff --git a/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.cpp b/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.cpp
+index 0b30e27..31ce116 100644
+--- a/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.cpp
++++ b/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.cpp
+@@ -3,6 +3,7 @@
+ #include <NitroModules/NitroDefines.hpp>
+ #include <NitroModules/ThreadUtils.hpp>
+ #include <cassert>
++#include <CoreFoundation/CoreFoundation.h>
+ #include <dispatch/dispatch.h>
+ #include <stdexcept>
+ 
+@@ -51,6 +52,54 @@ void ReactNitroDispatcher::runAsync(std::function<void()>&& function) {
+   });
+ }
+ 
++void ReactNitroDispatcher::installPostTask(jsi::Runtime& runtime) {
++  auto weakDispatcher = weak_from_this();
++  auto name = jsi::PropNameID::forAscii(runtime, "__nitroPostTask");
++  runtime.global().setProperty(
++      runtime, name,
++      jsi::Function::createFromHostFunction(
++          runtime, name, 1,
++          [weakDispatcher](jsi::Runtime& runtime, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
++            if (count < 1 || !args[0].isObject() || !args[0].getObject(runtime).isFunction(runtime)) {
++              throw jsi::JSError(runtime, "__nitroPostTask: the callback must be a function");
++            }
++            if (auto dispatcher = weakDispatcher.lock()) {
++              dispatcher->postMacrotask(args[0].getObject(runtime).getFunction(runtime));
++            }
++            return jsi::Value::undefined();
++          }));
++}
++
++void ReactNitroDispatcher::postMacrotask(jsi::Function&& callback) {
++  _macrotasks.push_back(std::move(callback));
++  auto weakDispatcher = weak_from_this();
++  // The block holds no JS value: it runs whichever task is oldest.
++  auto block = ^{
++    if (auto dispatcher = weakDispatcher.lock()) {
++      dispatcher->runMacrotask();
++    }
++  };
++  // UNVERIFIED on a device. A block added while the run loop's blocks run
++  // waits for the next pass, so input and display work interleave between
++  // tasks. dispatch_async(main) is the conservative alternative.
++  CFRunLoopRef loop = CFRunLoopGetMain();
++  CFRunLoopPerformBlock(loop, kCFRunLoopCommonModes, block);
++  CFRunLoopWakeUp(loop);
++}
++
++void ReactNitroDispatcher::runMacrotask() {
++  if (_runtime == nullptr || _macrotasks.empty()) {
++    return;
++  }
++  auto function = std::move(_macrotasks.front());
++  _macrotasks.pop_front();
++  try {
++    withJSEntry(*_runtime, [&] { function.call(*_runtime); });
++  } catch (...) {
++    nitro::GlobalErrorHandler::reportError(nitro::ErrorSource::JSCallback, std::current_exception());
++  }
++}
++
+ bool ReactNitroDispatcher::isOnDispatcher() {
+   return nitro::ThreadUtils::isUIThread();
+ }
+@@ -92,6 +141,7 @@ void ReactNitroDispatcher::invalidate() noexcept {
+   assert(isOnDispatcher() && "Destroy a runtime on its thread!");
+   assert(_entryDepth == 0 && "Cannot destroy a runtime while it is executing JS!");
+ #endif
++  _macrotasks.clear();
+   _runtime = nullptr;
+ }
+ 
+diff --git a/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.hpp b/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.hpp
+index cfa82bf..b5d4946 100644
+--- a/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.hpp
++++ b/Sources/ReactNitroRuntimeCxx/ReactNitroDispatcher.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <NitroModules/Dispatcher.hpp>
+ #include <cstddef>
++#include <deque>
+ #include <memory>
+ 
+ namespace margelo::nitro::runtime {
+@@ -24,9 +25,17 @@ public:
+   // Called on the main thread before the runtime is destroyed.
+   void invalidate() noexcept;
+ 
++  // globalThis.__nitroPostTask(callback), as on Android: one queued callback
++  // per main run loop pass, in its own JS entry, via CFRunLoopPerformBlock in
++  // the common modes. Not verified on a device.
++  void installPostTask(jsi::Runtime& runtime);
++
+ private:
+   jsi::Runtime& getRuntime();
+   void drainMicrotasks(jsi::Runtime& runtime) noexcept;
++  void postMacrotask(jsi::Function&& callback);
++  void runMacrotask();
++  std::deque<jsi::Function> _macrotasks;
+ 
+   // Only accessed on the main thread. JSRuntime owns the VM and invalidates this
+   // borrow before teardown; retaining a Dispatcher never keeps the VM alive.
+diff --git a/android/src/main/cpp/AndroidDispatcher.cpp b/android/src/main/cpp/AndroidDispatcher.cpp
+index b8a7425..871bc87 100644
+--- a/android/src/main/cpp/AndroidDispatcher.cpp
++++ b/android/src/main/cpp/AndroidDispatcher.cpp
+@@ -1,5 +1,8 @@
+ #include "AndroidDispatcher.hpp"
+ #include <NitroModules/GlobalErrorHandler.hpp>
++#include <NitroModules/JNativeRunnable.hpp>
++#include <NitroModules/JRunnable.hpp>
++#include <fbjni/fbjni.h>
+ #include <NitroModules/NitroDefines.hpp>
+ #include <NitroModules/ThreadUtils.hpp>
+ #include <cassert>
+@@ -8,6 +11,57 @@
+ 
+ namespace margelo::nitro::runtime {
+ 
++namespace {
++struct JLooper : jni::JavaClass<JLooper> {
++  static constexpr auto kJavaDescriptor = "Landroid/os/Looper;";
++  static jni::local_ref<JLooper> getMainLooper() {
++    static const auto method = javaClassStatic()->getStaticMethod<jni::local_ref<JLooper>()>("getMainLooper");
++    return method(javaClassStatic());
++  }
++};
++
++struct JHandler;
++
++struct JMessage : jni::JavaClass<JMessage> {
++  static constexpr auto kJavaDescriptor = "Landroid/os/Message;";
++  static jni::local_ref<JMessage> obtain(jni::alias_ref<JHandler> handler, jni::alias_ref<JRunnable> runnable);
++  void setAsynchronous(bool async) {
++    static const auto method = javaClassStatic()->getMethod<void(jboolean)>("setAsynchronous");
++    method(self(), async ? JNI_TRUE : JNI_FALSE);
++  }
++};
++
++struct JHandler : jni::JavaClass<JHandler> {
++  static constexpr auto kJavaDescriptor = "Landroid/os/Handler;";
++  static jni::local_ref<JHandler> create(jni::alias_ref<JLooper> looper) {
++    return newInstance(looper);
++  }
++  void post(jni::alias_ref<JRunnable> runnable) {
++    static const auto method = javaClassStatic()->getMethod<jboolean(jni::alias_ref<JRunnable>)>("post");
++    method(self(), runnable);
++  }
++  void postAtFrontOfQueue(jni::alias_ref<JRunnable> runnable) {
++    static const auto method = javaClassStatic()->getMethod<jboolean(jni::alias_ref<JRunnable>)>("postAtFrontOfQueue");
++    method(self(), runnable);
++  }
++  void sendMessage(jni::alias_ref<JMessage> message) {
++    static const auto method = javaClassStatic()->getMethod<jboolean(jni::alias_ref<JMessage>)>("sendMessage");
++    method(self(), message);
++  }
++};
++
++jni::local_ref<JMessage> JMessage::obtain(jni::alias_ref<JHandler> handler, jni::alias_ref<JRunnable> runnable) {
++  static const auto method =
++      javaClassStatic()->getStaticMethod<jni::local_ref<JMessage>(jni::alias_ref<JHandler>, jni::alias_ref<JRunnable>)>("obtain");
++  return method(javaClassStatic(), handler, runnable);
++}
++
++jni::alias_ref<JHandler> mainHandler() {
++  static const auto handler = jni::make_global(JHandler::create(JLooper::getMainLooper()));
++  return handler;
++}
++} // namespace
++
+ // Initialized when Android creates its first runtime on the main Looper.
+ static const std::thread::id& runtimeThread() {
+   static const auto thread = std::this_thread::get_id();
+@@ -65,6 +119,70 @@ void AndroidDispatcher::runAsync(std::function<void()>&& function) {
+   });
+ }
+ 
++void AndroidDispatcher::installPostTask(jsi::Runtime& runtime) {
++  auto weak = weak_from_this();
++  auto name = jsi::PropNameID::forAscii(runtime, "__nitroPostTask");
++  runtime.global().setProperty(
++      runtime, name,
++      jsi::Function::createFromHostFunction(
++          runtime, name, 2,
++          [weak](jsi::Runtime& runtime, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
++            if (count < 1 || !args[0].isObject() || !args[0].getObject(runtime).isFunction(runtime))
++              throw jsi::JSError(runtime, "__nitroPostTask: the callback must be a function");
++            // BENCH ONLY: an optional mode picks the post (0 Handler.post,
++            // 1 async Message, the default, 2 postAtFrontOfQueue).
++            int mode = count > 1 && args[1].isNumber() ? static_cast<int>(args[1].getNumber()) : 1;
++            if (auto dispatcher = weak.lock())
++              dispatcher->postMacrotask(args[0].getObject(runtime).getFunction(runtime), mode);
++            return jsi::Value::undefined();
++          }));
++}
++
++void AndroidDispatcher::postMacrotask(jsi::Function&& callback, int mode) {
++#ifdef NITRO_DEBUG
++  assert(isOnDispatcher());
++#endif
++  _macrotasks.push_back(std::move(callback));
++  auto weak = weak_from_this();
++  // The runnable holds no JS value: it runs whichever task is oldest.
++  auto runnable = JNativeRunnable::newObjectCxxArgs([weak] {
++    auto dispatcher = weak.lock();
++    if (dispatcher == nullptr || dispatcher->_runtime == nullptr)
++      return;
++    auto task = [weak] {
++      auto dispatcher = weak.lock();
++      if (dispatcher == nullptr || dispatcher->_runtime == nullptr || dispatcher->_macrotasks.empty())
++        return;
++      auto function = std::move(dispatcher->_macrotasks.front());
++      dispatcher->_macrotasks.pop_front();
++      function.call(*dispatcher->_runtime);
++    };
++    if (!dispatcher->_active) {
++      dispatcher->_pending.push_back(std::move(task));
++      return;
++    }
++    try {
++      dispatcher->withJSEntry(*dispatcher->_runtime, std::move(task));
++    } catch (...) {
++      GlobalErrorHandler::reportError(ErrorSource::JSCallback, std::current_exception());
++    }
++  });
++  // An asynchronous message: a sync barrier (posted by ViewRootImpl while a
++  // traversal is pending) holds plain Handler.post / postDelayed(0) messages
++  // until the next frame, about 9 ms on a 60 Hz display. Async messages pass
++  // it, the way Choreographer's own frame messages do.
++  auto handler = mainHandler();
++  if (mode == 0) {
++    handler->post(runnable);
++  } else if (mode == 2) {
++    handler->postAtFrontOfQueue(runnable);
++  } else {
++    auto message = JMessage::obtain(handler, runnable);
++    message->setAsynchronous(true);
++    handler->sendMessage(message);
++  }
++}
++
+ void AndroidDispatcher::enterJS(jsi::Runtime& runtime) {
+   if (!_active)
+     throw std::runtime_error("The Android host is detached from its runtime.");
+@@ -88,6 +206,7 @@ void AndroidDispatcher::invalidate() noexcept {
+   assert(isOnDispatcher() && _entryDepth == 0);
+ #endif
+   _pending.clear();
++  _macrotasks.clear();
+   _runtime = nullptr;
+ }
+ 
+diff --git a/android/src/main/cpp/AndroidDispatcher.hpp b/android/src/main/cpp/AndroidDispatcher.hpp
+index d04498e..0c37a08 100644
+--- a/android/src/main/cpp/AndroidDispatcher.hpp
++++ b/android/src/main/cpp/AndroidDispatcher.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <NitroModules/Dispatcher.hpp>
+ #include <cstddef>
++#include <deque>
+ #include <memory>
+ #include <vector>
+ 
+@@ -25,9 +26,18 @@ public:
+   void invalidate() noexcept;
+   void setActive(bool active);
+ 
++  // Installs globalThis.__nitroPostTask(callback): queues callback as a
++  // macrotask on the main looper, posted as an asynchronous Message so a
++  // pending traversal's sync barrier does not hold it. Each looper message
++  // runs exactly one queued callback (oldest first) inside its own JS entry,
++  // so microtasks drain between tasks and input and frame messages
++  // interleave. Never synchronous, never a microtask.
++  void installPostTask(jsi::Runtime& runtime);
++
+ private:
+   jsi::Runtime& getRuntime();
+   void drainMicrotasks(jsi::Runtime& runtime) noexcept;
++  void postMacrotask(jsi::Function&& callback, int mode);
+ 
+   const std::shared_ptr<nitro::Dispatcher> _uiDispatcher;
+ 
+@@ -37,6 +47,7 @@ private:
+   size_t _entryDepth = 0;
+   bool _active = true;
+   std::vector<std::function<void()>> _pending;
++  std::deque<jsi::Function> _macrotasks;
+ };
+ 
+ } // namespace margelo::nitro::runtime
+diff --git a/android/src/main/cpp/AndroidRuntime.cpp b/android/src/main/cpp/AndroidRuntime.cpp
+index edfb5eb..ecf8305 100644
+--- a/android/src/main/cpp/AndroidRuntime.cpp
++++ b/android/src/main/cpp/AndroidRuntime.cpp
+@@ -26,6 +26,7 @@ AndroidRuntime::AndroidRuntime() {
+     _dispatcher->withJSEntry(*_runtime, [&] {
+       layout::installHermesBindings(*_runtime);
+       install(*_runtime, _dispatcher);
++      _dispatcher->installPostTask(*_runtime);
+       networking::WebSocketRuntime::install(_dispatcher);
+ #ifdef REACT_NITRO_STATIC_FRAMEWORK
+       _runtime->evaluateSHUnit(sh_export_nitro_framework);
+diff --git a/src/installGlobals.ts b/src/installGlobals.ts
+index fc116dd..3c65ac6 100644
+--- a/src/installGlobals.ts
++++ b/src/installGlobals.ts
+@@ -41,6 +41,41 @@ globalThis.clearInterval = (timeoutId) => {
+   return timers.clearInterval(timeoutId)
+ }
+ 
++// setImmediate: a macrotask, run as soon as the main looper reaches it. The
++// `scheduler` package prefers setImmediate over MessageChannel and
++// setTimeout(0) and reads it once at module init, so it is installed here.
++// Without it, scheduler falls back to setTimeout(0), whose looper message
++// waits behind a pending traversal's sync barrier (about one frame).
++{
++  const g = globalThis as {
++    setImmediate?: unknown
++    clearImmediate?: unknown
++    __nitroPostTask?: (callback: () => void) => void
++    __immediateCalls?: number
++    __immediatePath?: string
++  }
++  if (typeof g.setImmediate !== 'function' && typeof g.__nitroPostTask === 'function') {
++    const post = g.__nitroPostTask
++    const cancelled = new Set<number>()
++    let nextId = 1
++    // BENCH ONLY: counts calls so the bench can show scheduler slices.
++    g.__immediateCalls = 0
++    g.__immediatePath = 'native-async'
++    g.setImmediate = (callback: (...args: unknown[]) => void, ...args: unknown[]) => {
++      g.__immediateCalls!++
++      const id = nextId++
++      post(() => {
++        if (cancelled.delete(id)) return
++        callback(...args)
++      })
++      return id
++    }
++    g.clearImmediate = (id: number) => {
++      if (id > 0 && id < nextId) cancelled.add(id)
++    }
++  }
++}
++
+ globalThis.URL = URL
+ globalThis.URLSearchParams = URLSearchParams
+ 

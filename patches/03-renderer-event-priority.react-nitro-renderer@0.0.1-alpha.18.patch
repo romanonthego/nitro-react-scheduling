@@ -1,0 +1,239 @@
+diff --git a/src/NitroRendererHostConfig.ts b/src/NitroRendererHostConfig.ts
+index af2fa86..94cb2ff 100644
+--- a/src/NitroRendererHostConfig.ts
++++ b/src/NitroRendererHostConfig.ts
+@@ -9,9 +9,10 @@ import type {
+   ReconcilerHostContext,
+   ReconcilerProps,
+ } from "./types/ReactNitroReconcilerHostConfig";
+-import { DefaultEventPriority } from "react-reconciler/constants";
++import { DefaultEventPriority, NoEventPriority } from "react-reconciler/constants";
+ import type { View } from "./specs/View.nitro";
+ import { viewRegistry } from "./ViewRegistry";
++import { currentEvent } from "./eventPriority";
+ import { getViewLayoutNode } from "./getViewLayoutNode";
+ import { arePropArraysEqual } from "./utils/arePropArraysEqual";
+ import type { ReactNode } from "react";
+@@ -34,7 +35,9 @@ const reconcilerViewRegistry = viewRegistry as {
+ };
+ 
+ export function createNitroRenderer(rootView: View) {
+-  let currentUpdatePriority = DefaultEventPriority;
++  // NoEventPriority, as in react-dom: an update with no explicit priority
++  // resolves to the priority of the native event being dispatched.
++  let currentUpdatePriority: number = NoEventPriority;
+ 
+   const mountedViews = new Map<NLNodeRef, View>();
+   const layoutRootNode = getViewLayoutNode(rootView);
+@@ -211,7 +214,11 @@ export function createNitroRenderer(rootView: View) {
+       return currentUpdatePriority;
+     },
+     resolveUpdatePriority() {
+-      return currentUpdatePriority;
++      if (currentUpdatePriority !== NoEventPriority) {
++        return currentUpdatePriority;
++      }
++      // react-dom: the priority of the event being dispatched, else Default.
++      return currentEvent.priority !== NoEventPriority ? currentEvent.priority : DefaultEventPriority;
+     },
+     scheduleMicrotask(fn) {
+       return globalThis.queueMicrotask(fn);
+@@ -224,10 +231,10 @@ export function createNitroRenderer(rootView: View) {
+     // react's scheduler performance tracking
+     trackSchedulerEvent() {},
+     resolveEventTimeStamp() {
+-      return performance.now();
++      return currentEvent.type !== null ? currentEvent.timeStamp : performance.now();
+     },
+     resolveEventType() {
+-      return null;
++      return currentEvent.type;
+     },
+     requestPostPaintCallback() {
+       // used for scheduling tracing
+diff --git a/src/components/TextInput/TextInput.tsx b/src/components/TextInput/TextInput.tsx
+index 104291a..7c49820 100644
+--- a/src/components/TextInput/TextInput.tsx
++++ b/src/components/TextInput/TextInput.tsx
+@@ -2,6 +2,7 @@ import { useCallback, useContext, useImperativeHandle, useLayoutEffect, useRef }
+ import { RootLayoutContext } from '../../contexts/RootLayoutContext'
+ import type { TextInput as NativeTextInput } from '../../specs/TextInput/TextInput.nitro'
+ import { TextInputHost } from './TextInputHost'
++import { discreteListener } from '../../eventPriority'
+ import type { TextInputProps } from './TextInputProps'
+ 
+ /**
+@@ -34,9 +35,9 @@ export function TextInput(props: TextInputProps) {
+       return
+     }
+     const layoutSubscription = input.addOnLayoutInvalidatedListener(requestLayout)
+-    const subscription = input.addOnTextChangedListener((change) => {
++    const subscription = input.addOnTextChangedListener(discreteListener('input', (change) => {
+       committedProps.current.onTextChanged?.(change)
+-    })
++    }))
+     return () => {
+       subscription.remove()
+       layoutSubscription.remove()
+@@ -65,9 +66,9 @@ export function TextInput(props: TextInputProps) {
+     if (input === null) {
+       return
+     }
+-    const subscription = input.addOnSelectionChangedListener((change) => {
++    const subscription = input.addOnSelectionChangedListener(discreteListener('selectionchange', (change) => {
+       committedProps.current.onSelectionChanged?.(change)
+-    })
++    }))
+     return subscription.remove
+   }, [observesSelection])
+ 
+diff --git b/src/eventPriority.ts b/src/eventPriority.ts
+new file mode 100644
+index 0000000..817646a
+--- /dev/null
++++ b/src/eventPriority.ts
+@@ -0,0 +1,115 @@
++// Event-scoped update priority, as react-dom derives it from window.event.
++//
++// Native input reaches JS through a few callback entry points: gesture
++// recognizer callbacks (onTap, onPan, onLongPress) and the TextInput
++// listeners. Each entry point runs the user callback inside runInEvent(),
++// which records the event's priority, type and timestamp for the duration of
++// the call. The host config's resolveUpdatePriority, resolveEventType and
++// resolveEventTimeStamp read it, so a setState inside a tap handler is
++// Discrete (SyncLane, committed in the microtask checkpoint the dispatcher
++// runs when the callback returns), a setState inside a pan move is
++// Continuous, and anything outside an event stays Default.
++//
++// Upstream this belongs in the binding layer that invokes hybrid callbacks
++// (one wrapper for every native -> JS event entry). From the renderer the
++// callback property has to be shadowed per instance; see scopeCallback.
++import {
++  ContinuousEventPriority,
++  DiscreteEventPriority,
++  NoEventPriority,
++} from "react-reconciler/constants";
++import { GestureRecognizerState } from "./specs/Gestures/GestureRecognizer.nitro";
++
++export const currentEvent = {
++  priority: NoEventPriority as number,
++  type: null as string | null,
++  timeStamp: 0,
++};
++
++export function runInEvent<R>(priority: number, type: string, fn: () => R): R {
++  const previousPriority = currentEvent.priority;
++  const previousType = currentEvent.type;
++  const previousTimeStamp = currentEvent.timeStamp;
++  currentEvent.priority = priority;
++  currentEvent.type = type;
++  currentEvent.timeStamp = performance.now();
++  try {
++    return fn();
++  } finally {
++    currentEvent.priority = previousPriority;
++    currentEvent.type = previousType;
++    currentEvent.timeStamp = previousTimeStamp;
++  }
++}
++
++// A recognizer in the Changed state is a move (pointermove: Continuous); its
++// other callbacks are a press, a release or a recognized tap (Discrete).
++function gesturePriority(recognizer: { state: GestureRecognizerState }): number {
++  return recognizer.state === GestureRecognizerState.Changed ? ContinuousEventPriority : DiscreteEventPriority;
++}
++
++type Callback = ((recognizer: any) => void) | undefined;
++
++function findSetter(object: object, property: string) {
++  for (let proto = Object.getPrototypeOf(object); proto !== null; proto = Object.getPrototypeOf(proto)) {
++    const descriptor = Object.getOwnPropertyDescriptor(proto, property);
++    if (descriptor !== undefined) return descriptor;
++  }
++  return undefined;
++}
++
++let warned = false;
++
++// Nitro defines hybrid properties on the class prototype as non-configurable
++// accessors, so the callback property is shadowed on each instance instead:
++// assignments go through a wrapper that scopes the event, then to the native
++// setter. The getter hands back what the app assigned.
++function scopeCallback(instance: object, property: string, type: string) {
++  const inherited = findSetter(instance, property);
++  if (inherited?.set === undefined) return;
++  let assigned: Callback;
++  try {
++    Object.defineProperty(instance, property, {
++      configurable: true,
++      enumerable: true,
++      get: () => assigned,
++      set(callback: Callback) {
++        assigned = callback;
++        inherited.set!.call(
++          instance,
++          callback === undefined
++            ? undefined
++            : (recognizer: any) => runInEvent(gesturePriority(recognizer), type, () => callback(recognizer)),
++        );
++      },
++    });
++  } catch (error) {
++    if (!warned) {
++      warned = true;
++      console.warn(`[react-nitro] event priority: cannot scope ${property}: ${String(error)}`);
++    }
++  }
++}
++
++// Wraps a generated hybrid class so each new instance gets its callback
++// property scoped before the app assigns it. The class is resolved lazily
++// (the generated binding looks it up on first use), and instanceof keeps
++// working through Symbol.hasInstance.
++export function withEventScope<C extends abstract new (...args: any[]) => object>(
++  getBase: () => C,
++  property: string,
++  type: string,
++): C {
++  const Scoped = function (...args: unknown[]) {
++    const instance = new (getBase() as any)(...args);
++    scopeCallback(instance, property, type);
++    return instance;
++  };
++  Object.defineProperty(Scoped, Symbol.hasInstance, { value: (value: unknown) => value instanceof getBase() });
++  return Scoped as unknown as C;
++}
++
++// For listeners registered by renderer components (TextInput).
++export function discreteListener<A extends unknown[]>(type: string, fn: (...args: A) => void): (...args: A) => void {
++  return (...args: A) => runInEvent(DiscreteEventPriority, type, () => fn(...args));
++}
+diff --git a/src/index.ts b/src/index.ts
+index b9cfcfe..daa727d 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -44,10 +44,21 @@ export type { EdgeInsets } from './specs/EdgeInsets'
+ export type { TextRange } from './specs/TextRange'
+ 
+ // Gestures
++import * as TapModule from './specs/Gestures/TapGestureRecognizer.nitro'
++import * as PanModule from './specs/Gestures/PanGestureRecognizer.nitro'
++import * as LongPressModule from './specs/Gestures/LongPressGestureRecognizer.nitro'
++import { withEventScope } from './eventPriority'
+ export { GestureRecognizerState } from './specs/Gestures/GestureRecognizer.nitro'
+-export * from './specs/Gestures/TapGestureRecognizer.nitro'
+-export * from './specs/Gestures/PanGestureRecognizer.nitro'
+-export * from './specs/Gestures/LongPressGestureRecognizer.nitro'
++export type * from './specs/Gestures/TapGestureRecognizer.nitro'
++export type * from './specs/Gestures/PanGestureRecognizer.nitro'
++export type * from './specs/Gestures/LongPressGestureRecognizer.nitro'
++// Gesture callbacks are where taps and pans enter JS: scope their update priority.
++export const TapGestureRecognizer = withEventScope(() => TapModule.TapGestureRecognizer, 'onTap', 'tap')
++export type TapGestureRecognizer = TapModule.TapGestureRecognizer
++export const PanGestureRecognizer = withEventScope(() => PanModule.PanGestureRecognizer, 'onPan', 'pan')
++export type PanGestureRecognizer = PanModule.PanGestureRecognizer
++export const LongPressGestureRecognizer = withEventScope(() => LongPressModule.LongPressGestureRecognizer, 'onLongPress', 'longpress')
++export type LongPressGestureRecognizer = LongPressModule.LongPressGestureRecognizer
+ 
+ // Animations
+ export { type Animator } from './specs/Animations/Animator.nitro'

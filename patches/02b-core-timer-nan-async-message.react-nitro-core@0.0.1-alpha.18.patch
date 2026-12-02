@@ -1,0 +1,29 @@
+diff --git a/android/src/main/java/com/margelo/nitro/core/HybridTimers.kt b/android/src/main/java/com/margelo/nitro/core/HybridTimers.kt
+index 5847dcc..53b350e 100644
+--- a/android/src/main/java/com/margelo/nitro/core/HybridTimers.kt
++++ b/android/src/main/java/com/margelo/nitro/core/HybridTimers.kt
+@@ -1,5 +1,6 @@
+ package com.margelo.nitro.core
+ 
++import android.os.Message
+ import java.lang.ref.WeakReference
+ 
+ class HybridTimers : HybridTimersSpec(), AutoCloseable {
+@@ -32,7 +33,16 @@ class HybridTimers : HybridTimersSpec(), AutoCloseable {
+         }
+       }
+     timers[id] = task
+-    handler.postDelayed(task, delay)
++    if (ms.isNaN() && !repeats) {
++      // setImmediate: an asynchronous message, so a pending traversal's sync
++      // barrier does not hold it back. It still runs after the current
++      // message, frame callbacks included.
++      val message = Message.obtain(handler, task)
++      message.isAsynchronous = true
++      handler.sendMessage(message)
++    } else {
++      handler.postDelayed(task, delay)
++    }
+     return id
+   }
+ 
