@@ -163,8 +163,11 @@ events of each kind per run.) What it shows:
 - **The difference 03 makes is a tap during a transition.** With Default
   priority, a column tap while the heavy transition renders committed only
   after the whole transition, about 600 ms later, in every one of 21 taps.
-  With 03 (or blanket sync) it committed in 29 ms, inside the next frame. We
-  did not look into why the Default update does not interrupt the transition.
+  With 03 (or blanket sync) it committed in 29 ms, inside the next frame.
+  This is React's own rule, not a Nitro bug: `getNextLanes` in
+  react-reconciler 0.34 keeps rendering an in-progress transition when the
+  new update is `DefaultLane`. Only a higher lane, such as the Discrete lane
+  03 assigns, interrupts it.
 - **Passive effects move to the commit** under 03, as with a `click` in
   react-dom: effect p50 equals commit p50 instead of trailing it by 11–22 ms.
 
@@ -309,7 +312,7 @@ commit synchronously. What blanket sync would add or cost on top, from the
 | Time slicing of non-transition renders | lost |
 | Batching across callbacks | lost |
 | Passive effect timing | changes (flush at commit, not after paint) |
-| Frame drops under heavy work | none in the 0.2.1 run (55–60 fps); 43 fps / 26.8 ms p95 in one alpha.17 dense run; 34 fps for flush-at-dispatch on 0.2.1 |
+| Frame drops under heavy work | 0.2.1: dense and churn windows held 55–60 fps, one sparse A + sync window fell to 49; alpha.17: 43 fps / 26.8 ms p95 in one dense run; flush-at-dispatch on 0.2.1: 34 fps |
 | Matches react-dom semantics | no |
 
 Recommendation: ship 01 (or 02a + 02b) and 03; leave Default updates on the
@@ -376,6 +379,14 @@ versions are in `patches/alpha.18/`.
 - **The patches in `patches/` differ from the measured bench builds** only
   where noted: the `a-native` and `ab` arms use the bench runtime patch (01
   plus a probe-only `mode` argument and a counter).
+- **Four 0.2.1 APKs carried a stale native runtime.** `sync` and `flush`
+  (sheet) and `stock` and `sync` (tap) were built right after an arm with
+  patch 01, and the incremental native build kept `__nitroPostTask` in their
+  `.so`. Their JS was unpatched (`setImmediate` was undefined in all four), so
+  the scheduler used `setTimeout` as intended; the stale function only served
+  the barrier probe's `nAsync`/`nFront`/`nPost` rows in the two sheet builds.
+  `build_arm.sh` now drops the native build caches; a stock rebuild with it
+  has no `__nitroPostTask`. The four arms were not re-measured.
 - The original runs had a small fps overlay on screen; it is not included
   here.
 

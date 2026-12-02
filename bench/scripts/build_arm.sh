@@ -58,6 +58,9 @@ grep -q "^const SCENE: 'sheet' | 'tap' = '$scene'" src/BenchApp.tsx || { echo "c
 bun install
 # The framework bytecode is generated from node_modules; drop it so a patch change is never served from cache.
 rm -rf .nitro/android/runtime-build/generated/nitroUI
+# bun restores unpatched files with their old mtimes, so an incremental native
+# build can keep the previous arm's runtime. Drop the native build caches too.
+rm -rf .nitro/android/runtime-build/intermediates/cxx .nitro/android/cxx
 echo "patch markers: native-postTask=$(grep -c __nitroPostTask node_modules/nitro-ui-runtime/Sources/NitroUIRuntimeCxx/*.cpp 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')" \
   "benchFlushSync=$(grep -rl __benchFlushSync node_modules/nitro-ui-renderer/src 2>/dev/null | wc -l | tr -d ' ')"
 suffix=$([ "$scene" = tap ] && echo tap || echo off)
